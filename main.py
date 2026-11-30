@@ -46,6 +46,19 @@ BTN_STATS = "📊 Statistika"
 BTN_CANCEL = "❌ Bekor qilish"
 BTN_DONE = "✅ Tayyor"
 
+COMMISSION = (
+    "💡 <b>Muhim ma'lumot:</b>\n"
+    "Agar sizning uyingizni student ijaraga olsa, uy narxining <b>20%</b> qismi "
+    "bizga (xizmat haqi sifatida) to'lanadi."
+)
+WELCOME = (
+    "Assalomu alaykum! 👋\n\n"
+    "<b>KvartiraTopamiz24/7</b> botiga xush kelibsiz!\n\n"
+    "🎓 Studentlar bu yerda o'ziga mos ijara uy topadi.\n"
+    "🏠 Uy egalari uyini e'lon qilib, ijarachi topadi.\n\n"
+    "Siz kimsiz?"
+)
+
 
 # ---------- Baza ----------
 async def init_db():
@@ -77,6 +90,19 @@ async def init_db():
             status TEXT NOT NULL DEFAULT 'pending',
             created_at TIMESTAMPTZ DEFAULT NOW()
         )"""
+    )
+    await pool.execute(
+        """
+        CREATE TABLE IF NOT EXISTS requests (
+            id SERIAL PRIMARY KEY,
+            student_id BIGINT NOT NULL,
+            listing_id INT NOT NULL,
+            people INT NOT NULL,
+            created_at TIMESTAMPTZ DEFAULT NOW()
+        )"""
+    )
+    await pool.execute(
+        "ALTER TABLE requests ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'pending'"
     )
     await pool.execute(
         "CREATE INDEX IF NOT EXISTS idx_listings_search ON listings(status, region, district)"
@@ -144,15 +170,17 @@ def districts_kb(prefix: str, ri: int, back: str):
 
 
 # ---------- Yordamchilar ----------
-def listing_text(r) -> str:
-    return (
+def listing_text(r, show_phone: bool = True) -> str:
+    t = (
         f"🏠 <b>{e(r['address'])}</b>\n"
         f"📍 {e(REGIONS[r['region']][0])}, {e(REGIONS[r['region']][1][r['district']])}\n"
         f"💰 Narxi: {e(r['price'])}\n"
         f"👥 Sig'imi: {r['capacity']} kishigacha\n"
-        f"📝 {e(r['description'] or '-')}\n"
-        f"📞 {e(r['phone'] or '-')}"
+        f"📝 {e(r['description'] or '-')}"
     )
+    if show_phone:
+        t += f"\n📞 {e(r['phone'] or '-')}"
+    return t
 
 
 async def send_photos(bot: Bot, chat_id: int, photos: list, caption: str | None = None):
@@ -192,7 +220,7 @@ async def start(m: Message, state: FSMContext):
     if role:
         await m.answer("Asosiy menyu 👇", reply_markup=menu_kb(role, u.id))
     else:
-        await m.answer("Assalomu alaykum! 👋\nSiz kimsiz?", reply_markup=role_kb())
+        await m.answer(WELCOME, reply_markup=role_kb())
 
 
 @router.message(F.text == BTN_ROLE)
@@ -214,7 +242,10 @@ async def set_role(cb: CallbackQuery):
     if role == "student":
         txt = "🎓 Siz Student sifatida kirdingiz.\nUy qidirish uchun tugmani bosing."
     else:
-        txt = "🏠 Siz Odam (uy egasi) sifatida kirdingiz.\nE'lon berish uchun tugmani bosing."
+        txt = (
+            "🏠 Siz Odam (uy egasi) sifatida kirdingiz.\nE'lon berish uchun tugmani bosing.\n\n"
+            + COMMISSION
+        )
     await cb.message.answer(txt, reply_markup=menu_kb(role, u.id))
     await cb.answer()
 
@@ -245,7 +276,7 @@ async def add_start(m: Message, state: FSMContext):
         return await m.answer("Bu funksiya faqat «Odam» roli uchun.")
     await state.clear()
     await state.set_state(Add.region)
-    await m.answer("E'lon berishni boshlaymiz.", reply_markup=cancel_kb())
+    await m.answer(f"E'lon berishni boshlaymiz.\n\n{COMMISSION}", reply_markup=cancel_kb())
     await m.answer("Uy qaysi viloyatda?", reply_markup=regions_kb("nr"))
 
 
@@ -474,8 +505,8 @@ async def show_listing(cb: CallbackQuery, ri: int, dj: int, idx: int):
         f"SELECT * FROM listings WHERE {where} ORDER BY id OFFSET $3 LIMIT 1", ri, dj, idx
     )
     photos = json.loads(r["photos"])
-    caption = f"<b>{idx + 1}/{count}</b>\n\n{listing_text(r)}"
-    rows = []
+    caption = f"<b>{idx + 1}/{count}</b>\n\n{listing_text(r, show_phone=False)}"
+    rows = [[ib("💬 Gaplashish", f"ct:{r['id']}")]]
     if count > 1:
         rows.append(
             [ib("⬅️ Oldingi", f"v:{ri}:{dj}:{idx - 1}"), ib("Keyingisi ➡️", f"v:{ri}:{dj}:{idx + 1}")]
@@ -507,6 +538,161 @@ async def all_photos(cb: CallbackQuery, bot: Bot):
     await cb.answer()
 
 
+# ---------- STUDENT: gaplashish ----------
+class Contact(StatesGroup):
+    people = State()
+
+
+@router.callback_query(F.data.startswith("ct:"))
+async def contact_start(cb: CallbackQuery, state: FSMContext):
+    lid = int(cb.data.split(":")[1])
+    ok = await pool.fetchval(
+        "SELECT 1 FROM listings WHERE id=$1 AND status='approved'", lid
+    )
+    if not ok:
+        return await cb.answer("Bu e'lon endi mavjud emas", show_alert=True)
+    await state.clear()
+    await state.update_data(lid=lid)
+    await state.set_state(Contact.people)
+    await cb.message.answer(
+        "👥 Uyda nechi kishi yashamoqchisiz?\n(faqat raqam yozing, masalan: 2)",
+        reply_markup=cancel_kb(),
+    )
+    await cb.answer()
+
+
+@router.message(Contact.people, F.text)
+async def contact_people(m: Message, state: FSMContext, bot: Bot):
+    txt = m.text.strip()
+    if not txt.isdigit() or not (0 < int(txt) < 100):
+        return await m.answer("Iltimos, faqat raqam yozing. Masalan: 2")
+    people = int(txt)
+    d = await state.get_data()
+    r = await pool.fetchrow(
+        "SELECT * FROM listings WHERE id=$1 AND status='approved'", d["lid"]
+    )
+    role = await get_role(m.from_user.id) or "student"
+    if not r:
+        await state.clear()
+        return await m.answer(
+            "Bu e'lon endi mavjud emas.", reply_markup=menu_kb(role, m.from_user.id)
+        )
+    if people > r["capacity"]:
+        return await m.answer(
+            f"Bu uyga ko'pi bilan {r['capacity']} kishi sig'adi.\n"
+            f"Qayta yozing yoki «{BTN_CANCEL}» ni bosing."
+        )
+    rid = await pool.fetchval(
+        "INSERT INTO requests(student_id, listing_id, people) VALUES($1,$2,$3) RETURNING id",
+        m.from_user.id, r["id"], people,
+    )
+    await state.clear()
+    sent = await notify_owner(bot, m.from_user, r, people, rid)
+    if sent:
+        msg = (
+            "✅ So'rovingiz uy egasiga yuborildi.\n"
+            "U rozi bo'lsa, sizga uning telefon raqamini yuboramiz."
+        )
+    else:
+        msg = "😔 Uy egasiga xabar yuborib bo'lmadi. Admin siz bilan bog'lanadi."
+    await m.answer(msg, reply_markup=menu_kb(role, m.from_user.id))
+    await notify_contact(bot, m.from_user, r, people, sent)
+
+
+async def notify_contact(bot: Bot, student, r, people: int, sent: bool = True):
+    owner = await pool.fetchrow(
+        "SELECT full_name, username FROM users WHERE id=$1", r["owner_id"]
+    )
+    s_un = f"@{student.username}" if student.username else "-"
+    o_name = owner["full_name"] if owner else "-"
+    o_un = f"@{owner['username']}" if owner and owner["username"] else "-"
+    status_line = (
+        "⏳ Uy egasiga yuborildi, javob kutilmoqda"
+        if sent
+        else "⚠️ Uy egasiga yuborib bo'lmadi, o'zingiz bog'laning"
+    )
+    text = (
+        "💬 <b>Yangi so'rov (Gaplashish)</b>\n"
+        f"{status_line}\n\n"
+        f"🎓 Student: <a href=\"tg://user?id={student.id}\">{e(student.full_name)}</a> "
+        f"({e(s_un)}, ID: {student.id})\n"
+        f"👥 Yashamoqchi: <b>{people} kishi</b>\n\n"
+        f"🏠 <b>E'lon #{r['id']}</b>\n{listing_text(r)}\n\n"
+        f"👤 Uy egasi: <a href=\"tg://user?id={r['owner_id']}\">{e(o_name)}</a> "
+        f"({e(o_un)}, ID: {r['owner_id']})"
+    )
+    await bot.send_message(ADMIN_ID, text)
+
+
+async def notify_owner(bot: Bot, student, r, people: int, rid: int) -> bool:
+    text = (
+        "💬 <b>Sizning e'loningizga student qiziqdi!</b>\n\n"
+        f"🎓 Student: {e(student.full_name)}\n"
+        f"👥 Yashamoqchi: <b>{people} kishi</b>\n\n"
+        f"🏠 <b>E'lon #{r['id']}</b>\n{listing_text(r, show_phone=False)}\n\n"
+        "Agar rozi bo'lsangiz, studentga telefon raqamingiz yuboriladi."
+    )
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[[ib("✅ Roziman", f"ok:{rid}"), ib("❌ Rad etaman", f"no:{rid}")]]
+    )
+    try:
+        await bot.send_message(r["owner_id"], text, reply_markup=kb)
+        return True
+    except Exception:
+        logging.warning("Uy egasiga xabar yuborib bo'lmadi: %s", r["owner_id"])
+        return False
+
+
+@router.callback_query(F.data.regexp(r"^(ok|no):\d+$"))
+async def owner_reply(cb: CallbackQuery, bot: Bot):
+    action, rid = cb.data.split(":")
+    rid = int(rid)
+    rq = await pool.fetchrow(
+        "SELECT student_id, listing_id, people FROM requests WHERE id=$1", rid
+    )
+    if not rq:
+        return await cb.answer("So'rov topilmadi", show_alert=True)
+    r = await pool.fetchrow("SELECT * FROM listings WHERE id=$1", rq["listing_id"])
+    if not r or r["owner_id"] != cb.from_user.id:
+        return await cb.answer("Ruxsat yo'q", show_alert=True)
+    upd = await pool.fetchval(
+        "UPDATE requests SET status=$1 WHERE id=$2 AND status='pending' RETURNING id",
+        "accepted" if action == "ok" else "declined", rid,
+    )
+    if upd is None:
+        await cb.message.edit_reply_markup(reply_markup=None)
+        return await cb.answer("Siz allaqachon javob bergansiz", show_alert=True)
+
+    if action == "ok":
+        await cb.message.edit_text(
+            f"✅ So'rov #{rid} — siz rozi bo'ldingiz.\n"
+            "Studentga telefon raqamingiz yuborildi.\n\n"
+            "Eslatma: ijara kelishilsa, narxning 20% qismi bizga (xizmat haqi) to'lanadi."
+        )
+        student_msg = (
+            "✅ <b>Uy egasi rozi bo'ldi!</b>\n\n"
+            f"{listing_text(r)}\n\n"
+            "Uy egasi bilan shu raqam orqali bog'laning."
+        )
+        admin_msg = f"ℹ️ So'rov #{rid} (E'lon #{r['id']}): uy egasi ✅ rozi bo'ldi, studentga raqam yuborildi."
+    else:
+        await cb.message.edit_text(f"❌ So'rov #{rid} — siz rad etdingiz.")
+        student_msg = (
+            "😔 Afsus, uy egasi hozir qabul qila olmaydi.\n"
+            "Boshqa uylarni ko'rib chiqing."
+        )
+        admin_msg = f"ℹ️ So'rov #{rid} (E'lon #{r['id']}): uy egasi ❌ rad etdi."
+    try:
+        await bot.send_message(rq["student_id"], student_msg)
+    except Exception:
+        logging.warning("Studentga xabar yuborib bo'lmadi: %s", rq["student_id"])
+    try:
+        await bot.send_message(ADMIN_ID, admin_msg)
+    except Exception:
+        pass
+    await cb.answer()
+
+
 # ---------- ADMIN: statistika ----------
 @router.message(F.text == BTN_STATS)
 @router.message(Command("stats"))
@@ -524,6 +710,7 @@ async def stats(m: Message):
                   COUNT(*) FILTER (WHERE status='pending') pending,
                   COUNT(*) FILTER (WHERE status='rejected') rejected FROM listings"""
     )
+    rq = await pool.fetchval("SELECT COUNT(*) FROM requests")
     await m.answer(
         "📊 <b>Statistika</b>\n\n"
         f"👥 Foydalanuvchilar: <b>{u['total']}</b>\n"
@@ -532,7 +719,8 @@ async def stats(m: Message):
         f"📢 E'lonlar: <b>{l['total']}</b>\n"
         f"   ✅ Tasdiqlangan: {l['approved']}\n"
         f"   ⏳ Kutilmoqda: {l['pending']}\n"
-        f"   ❌ Rad etilgan: {l['rejected']}"
+        f"   ❌ Rad etilgan: {l['rejected']}\n\n"
+        f"💬 Gaplashish so'rovlari: <b>{rq}</b>"
     )
 
 
