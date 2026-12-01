@@ -137,6 +137,8 @@ def menu_kb(role: str, uid: int):
         rows = [[KeyboardButton(text=BTN_SEARCH)]]
     else:
         rows = [[KeyboardButton(text=BTN_ADD)], [KeyboardButton(text=BTN_MY)]]
+        if uid in ADMIN_IDS:
+            rows.append([KeyboardButton(text=BTN_SEARCH)])
     rows.append([KeyboardButton(text=BTN_ROLE)])
     if uid in ADMIN_IDS:
         rows.append([KeyboardButton(text=BTN_STATS)])
@@ -452,21 +454,7 @@ async def my_listings(m: Message):
     if not rows:
         return await m.answer("Sizda hali e'lon yo'q.")
     for r in rows:
-        kb = InlineKeyboardMarkup(inline_keyboard=[[ib("🗑 O'chirish", f"del:{r['id']}")]])
-        await m.answer(
-            f"#{r['id']} — {STATUS[r['status']]}\n\n{listing_text(r)}", reply_markup=kb
-        )
-
-
-@router.callback_query(F.data.startswith("del:"))
-async def delete_listing(cb: CallbackQuery):
-    lid = int(cb.data.split(":")[1])
-    res = await pool.execute(
-        "DELETE FROM listings WHERE id=$1 AND owner_id=$2", lid, cb.from_user.id
-    )
-    if res.endswith("1"):
-        await cb.message.edit_text(f"#{lid} e'lon o'chirildi.")
-    await cb.answer()
+        await m.answer(f"#{r['id']} — {STATUS[r['status']]}\n\n{listing_text(r)}")
 
 
 # ---------- STUDENT: qidirish ----------
@@ -526,6 +514,8 @@ async def show_listing(cb: CallbackQuery, ri: int, dj: int, idx: int):
         )
     if len(photos) > 1:
         rows.append([ib(f"📷 Barcha rasmlar ({len(photos)})", f"ph:{r['id']}")])
+    if cb.from_user.id in ADMIN_IDS:
+        rows.append([ib("🗑 O'chirish (admin)", f"adel:{r['id']}:{ri}:{dj}:{idx}")])
     rows.append([ib("🔙 Tumanlarga qaytish", f"sr:{ri}")])
     kb = InlineKeyboardMarkup(inline_keyboard=rows)
     try:
@@ -666,7 +656,10 @@ async def owner_reply(cb: CallbackQuery, bot: Bot):
     if not rq:
         return await cb.answer("So'rov topilmadi", show_alert=True)
     r = await pool.fetchrow("SELECT * FROM listings WHERE id=$1", rq["listing_id"])
-    if not r or r["owner_id"] != cb.from_user.id:
+    if not r:
+        await cb.message.edit_reply_markup(reply_markup=None)
+        return await cb.answer("Bu e'lon o'chirilgan", show_alert=True)
+    if r["owner_id"] != cb.from_user.id:
         return await cb.answer("Ruxsat yo'q", show_alert=True)
     upd = await pool.fetchval(
         "UPDATE requests SET status=$1 WHERE id=$2 AND status='pending' RETURNING id",
@@ -704,6 +697,41 @@ async def owner_reply(cb: CallbackQuery, bot: Bot):
     except Exception:
         pass
     await cb.answer()
+
+
+# ---------- ADMIN: e'lonni o'chirish ----------
+@router.callback_query(F.data.startswith("adel:"))
+async def admin_delete_ask(cb: CallbackQuery):
+    if cb.from_user.id not in ADMIN_IDS:
+        return await cb.answer("Ruxsat yo'q", show_alert=True)
+    _, lid, ri, dj, idx = cb.data.split(":")
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                ib("✅ Ha, o'chirish", f"ady:{lid}:{ri}:{dj}:{idx}"),
+                ib("❌ Yo'q", f"v:{ri}:{dj}:{idx}"),
+            ]
+        ]
+    )
+    await cb.message.edit_reply_markup(reply_markup=kb)
+    await cb.answer(f"E'lon #{lid} ni o'chirishni tasdiqlang")
+
+
+@router.callback_query(F.data.startswith("ady:"))
+async def admin_delete_do(cb: CallbackQuery, bot: Bot):
+    if cb.from_user.id not in ADMIN_IDS:
+        return await cb.answer("Ruxsat yo'q", show_alert=True)
+    _, lid, ri, dj, idx = cb.data.split(":")
+    lid, ri, dj, idx = int(lid), int(ri), int(dj), int(idx)
+    owner_id = await pool.fetchval(
+        "DELETE FROM listings WHERE id=$1 RETURNING owner_id", lid
+    )
+    if owner_id is not None:
+        try:
+            await bot.send_message(owner_id, f"🗑 E'loningiz (#{lid}) admin tomonidan o'chirildi.")
+        except Exception:
+            pass
+    await show_listing(cb, ri, dj, idx)
 
 
 # ---------- ADMIN: statistika ----------
