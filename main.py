@@ -158,16 +158,25 @@ def photos_kb():
     )
 
 
-def regions_kb(prefix: str, back=None):
-    rows = chunk([ib(n, f"{prefix}:{i}") for i, (n, _) in enumerate(REGIONS)])
+def with_count(name: str, counts, key) -> str:
+    c = counts.get(key) if counts else 0
+    return f"{name} ({c})" if c else name
+
+
+def regions_kb(prefix: str, back=None, counts=None):
+    rows = chunk(
+        [ib(with_count(n, counts, i), f"{prefix}:{i}") for i, (n, _) in enumerate(REGIONS)]
+    )
     if back:
         rows.append([ib("🔙 Orqaga", back)])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-def districts_kb(prefix: str, ri: int, back: str):
+def districts_kb(prefix: str, ri: int, back: str, counts=None):
     ds = REGIONS[ri][1]
-    rows = chunk([ib(d, f"{prefix}:{ri}:{j}") for j, d in enumerate(ds)])
+    rows = chunk(
+        [ib(with_count(d, counts, j), f"{prefix}:{ri}:{j}") for j, d in enumerate(ds)]
+    )
     rows.append([ib("🔙 Orqaga", back)])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
@@ -458,24 +467,49 @@ async def my_listings(m: Message):
 
 
 # ---------- STUDENT: qidirish ----------
+async def region_counts() -> dict:
+    rows = await pool.fetch(
+        "SELECT region, COUNT(*) AS c FROM listings WHERE status='approved' GROUP BY region"
+    )
+    return {r["region"]: r["c"] for r in rows}
+
+
+async def district_counts(ri: int) -> dict:
+    rows = await pool.fetch(
+        "SELECT district, COUNT(*) AS c FROM listings "
+        "WHERE status='approved' AND region=$1 GROUP BY district",
+        ri,
+    )
+    return {r["district"]: r["c"] for r in rows}
+
+
 @router.message(F.text == BTN_SEARCH)
 async def search(m: Message, state: FSMContext):
     await state.clear()
-    await m.answer("Shahringiz (viloyat)ni tanlang:", reply_markup=regions_kb("sr"))
+    await m.answer(
+        "Shahringiz (viloyat)ni tanlang:",
+        reply_markup=regions_kb("sr", counts=await region_counts()),
+    )
 
 
 @router.callback_query(F.data.startswith("sr:"))
 async def pick_region(cb: CallbackQuery):
     ri = int(cb.data.split(":")[1])
     await show_text(
-        cb, f"📍 {REGIONS[ri][0]}\nQaysi tumanda?", districts_kb("sd", ri, "sback")
+        cb,
+        f"📍 {REGIONS[ri][0]}\nQaysi tumanda?",
+        districts_kb("sd", ri, "sback", counts=await district_counts(ri)),
     )
     await cb.answer()
 
 
 @router.callback_query(F.data == "sback")
 async def back_regions(cb: CallbackQuery):
-    await show_text(cb, "Shahringiz (viloyat)ni tanlang:", regions_kb("sr"))
+    await show_text(
+        cb,
+        "Shahringiz (viloyat)ni tanlang:",
+        regions_kb("sr", counts=await region_counts()),
+    )
     await cb.answer()
 
 
