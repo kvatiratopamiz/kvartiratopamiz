@@ -29,7 +29,8 @@ from locations import REGIONS
 logging.basicConfig(level=logging.INFO)
 
 BOT_TOKEN = os.environ["BOT_TOKEN"]
-ADMIN_ID = int(os.environ["ADMIN_ID"])
+# Bir nechta admin: ADMIN_ID=123456789,987654321 (vergul bilan)
+ADMIN_IDS = {int(x) for x in os.environ["ADMIN_ID"].replace(" ", "").split(",") if x}
 DATABASE_URL = os.environ["DATABASE_URL"]
 MAX_PHOTOS = 5
 
@@ -137,7 +138,7 @@ def menu_kb(role: str, uid: int):
     else:
         rows = [[KeyboardButton(text=BTN_ADD)], [KeyboardButton(text=BTN_MY)]]
     rows.append([KeyboardButton(text=BTN_ROLE)])
-    if uid == ADMIN_ID:
+    if uid in ADMIN_IDS:
         rows.append([KeyboardButton(text=BTN_STATS)])
     return ReplyKeyboardMarkup(keyboard=rows, resize_keyboard=True)
 
@@ -181,6 +182,14 @@ def listing_text(r, show_phone: bool = True) -> str:
     if show_phone:
         t += f"\n📞 {e(r['phone'] or '-')}"
     return t
+
+
+async def to_admins(bot: Bot, text: str, **kw):
+    for aid in ADMIN_IDS:
+        try:
+            await bot.send_message(aid, text, **kw)
+        except Exception:
+            logging.warning("Adminga yuborib bo'lmadi: %s", aid)
 
 
 async def send_photos(bot: Bot, chat_id: int, photos: list, caption: str | None = None):
@@ -395,17 +404,21 @@ async def notify_admin(bot: Bot, lid: int, owner):
         f"👤 {e(owner.full_name)} ({e(uname)}, ID: {owner.id})"
     )
     photos = json.loads(r["photos"])
-    await send_photos(bot, ADMIN_ID, photos, caption)
+    for aid in ADMIN_IDS:
+        try:
+            await send_photos(bot, aid, photos, caption)
+        except Exception:
+            logging.warning("Adminga yuborib bo'lmadi: %s", aid)
     kb = InlineKeyboardMarkup(
         inline_keyboard=[[ib("✅ Tasdiqlash", f"ap:{lid}"), ib("❌ Rad etish", f"rj:{lid}")]]
     )
-    await bot.send_message(ADMIN_ID, f"E'lon #{lid} bo'yicha qaror:", reply_markup=kb)
+    await to_admins(bot, f"E'lon #{lid} bo'yicha qaror:", reply_markup=kb)
 
 
 # ---------- ADMIN: tasdiqlash / rad etish ----------
 @router.callback_query(F.data.regexp(r"^(ap|rj):\d+$"))
 async def moderate(cb: CallbackQuery, bot: Bot):
-    if cb.from_user.id != ADMIN_ID:
+    if cb.from_user.id not in ADMIN_IDS:
         return await cb.answer("Ruxsat yo'q", show_alert=True)
     action, lid = cb.data.split(":")
     lid = int(lid)
@@ -621,7 +634,7 @@ async def notify_contact(bot: Bot, student, r, people: int, sent: bool = True):
         f"👤 Uy egasi: <a href=\"tg://user?id={r['owner_id']}\">{e(o_name)}</a> "
         f"({e(o_un)}, ID: {r['owner_id']})"
     )
-    await bot.send_message(ADMIN_ID, text)
+    await to_admins(bot, text)
 
 
 async def notify_owner(bot: Bot, student, r, people: int, rid: int) -> bool:
@@ -687,7 +700,7 @@ async def owner_reply(cb: CallbackQuery, bot: Bot):
     except Exception:
         logging.warning("Studentga xabar yuborib bo'lmadi: %s", rq["student_id"])
     try:
-        await bot.send_message(ADMIN_ID, admin_msg)
+        await to_admins(bot, admin_msg)
     except Exception:
         pass
     await cb.answer()
@@ -697,7 +710,7 @@ async def owner_reply(cb: CallbackQuery, bot: Bot):
 @router.message(F.text == BTN_STATS)
 @router.message(Command("stats"))
 async def stats(m: Message):
-    if m.from_user.id != ADMIN_ID:
+    if m.from_user.id not in ADMIN_IDS:
         return
     u = await pool.fetchrow(
         """SELECT COUNT(*) total,
